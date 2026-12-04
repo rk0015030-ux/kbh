@@ -507,10 +507,26 @@ const defaultKbcAudioMap = {
   'correct answer.wav': 'audio-correct-answer'
 };
 
+function resolveMediaType(item, fallbackType = null) {
+  if (item && ['image', 'video', 'audio'].includes(item.type)) {
+    return item.type;
+  }
+  if (fallbackType && ['image', 'video', 'audio'].includes(fallbackType)) {
+    return fallbackType;
+  }
+  return inferMediaType(item?.name, item?.filename, item?.url || '');
+}
+
+function stripBase64(item) {
+  if (!item || typeof item !== 'object') return item;
+  const { base64, ...rest } = item;
+  return rest;
+}
+
 function getNextPermanentMediaNumber(type) {
   const prefix = `${type}-`;
   const numbers = [];
-  
+
   function scanMap(map) {
     if (!map) return;
     for (const [id, item] of map.entries()) {
@@ -534,22 +550,32 @@ function getNextPermanentMediaNumber(type) {
   return max + 1;
 }
 
-function getPermanentMediaId(type, filename, fallbackName = '') {
-  if (!filename && !fallbackName) {
-    return `${type}-${getNextPermanentMediaNumber(type)}`;
-  }
-
+function getPermanentMediaId(type, filename, fallbackName = '', preferredId = '') {
   const cleanFile = String(filename || '').trim();
   const cleanFallback = String(fallbackName || '').trim();
+  const cleanPreferred = String(preferredId || '').trim().toLowerCase();
+  const db = type === 'video' ? videoDatabase : (type === 'audio' ? audioDatabase : imageDatabase);
+
+  // 0. Honor explicit valid preferredId if unused or already assigned to same file/name
+  if (cleanPreferred && new RegExp(`^${type}-[a-z0-9-]+$`).test(cleanPreferred)) {
+    const existing = masterArchive.get(cleanPreferred) || db.get(cleanPreferred);
+    if (!existing || (cleanFile && existing.filename === cleanFile) || (cleanFallback && existing.name === cleanFallback)) {
+      return cleanPreferred;
+    }
+  }
+
+  if (!cleanFile && !cleanFallback) {
+    return `${type}-${getNextPermanentMediaNumber(type)}`;
+  }
 
   // 1. Check known audio presets
   if (type === 'audio' && defaultKbcAudioMap[cleanFile]) {
     return defaultKbcAudioMap[cleanFile];
   }
 
-  // 2. Search Master Archive (Highest Authority)
+  // 2. Search Master Archive (Highest Authority) matching same media type
   for (const [id, item] of masterArchive.entries()) {
-    if (!item) continue;
+    if (!item || resolveMediaType(item, type) !== type) continue;
     if (cleanFile && (item.filename === cleanFile || item.name === cleanFile)) {
       return id;
     }
@@ -559,7 +585,6 @@ function getPermanentMediaId(type, filename, fallbackName = '') {
   }
 
   // 3. Search Active Databases
-  const db = type === 'video' ? videoDatabase : (type === 'audio' ? audioDatabase : imageDatabase);
   for (const [id, item] of db.entries()) {
     if (!item) continue;
     if (cleanFile && (item.filename === cleanFile || item.name === cleanFile)) {
@@ -578,24 +603,88 @@ function getPermanentMediaId(type, filename, fallbackName = '') {
 
   // 5. Fresh assignment: Next sequential permanent number
   const nextNum = getNextPermanentMediaNumber(type);
-  const newId = `${type}-${nextNum}`;
-  return newId;
+  return `${type}-${nextNum}`;
 }
 
-function createImageId(filename = null) {
-  return filename ? getPermanentMediaId('image', filename) : `image-${getNextPermanentMediaNumber('image')}`;
+function createImageId(filename = null, preferredId = '') {
+  return (filename || preferredId)
+    ? getPermanentMediaId('image', filename, '', preferredId)
+    : `image-${getNextPermanentMediaNumber('image')}`;
 }
 
-function createVideoId(filename = null) {
-  return filename ? getPermanentMediaId('video', filename) : `video-${getNextPermanentMediaNumber('video')}`;
+function createVideoId(filename = null, preferredId = '') {
+  return (filename || preferredId)
+    ? getPermanentMediaId('video', filename, '', preferredId)
+    : `video-${getNextPermanentMediaNumber('video')}`;
 }
 
-function createAudioId(filename = null) {
-  return filename ? getPermanentMediaId('audio', filename) : `audio-${getNextPermanentMediaNumber('audio')}`;
+function createAudioId(filename = null, preferredId = '') {
+  return (filename || preferredId)
+    ? getPermanentMediaId('audio', filename, '', preferredId)
+    : `audio-${getNextPermanentMediaNumber('audio')}`;
 }
 
-async function saveRemoteMedia(mediaId, item, localFilePath = null) {
-  const type = item.type || inferMediaType(item.name, item.filename, item.url);
+// Serialized per-bucket Supabase metadata sync queue to avoid concurrent index overwrites
+const bucketMetadataSyncQueues = new Map();
+
+async function syncBucketMetadataToSupabase(type) {
+  const client = getOrCreateSupabase();
+  if (!client) return;
+
+  const bucketName = getBucketForType(type);
+  await ensureBucket(client, bucketName);
+
+  // Build stripped snapshot of masterArchive (preserving original IDs & history)
+  const archiveExport = {};
+  for (const [k, v] of masterArchive.entries()) {
+    if (!v) continue;
+    archiveExport[k] = { ...stripBase64(v), id: v.id || k, base64: v.base64 ? true : false };
+  }
+  try {
+    await client.storage
+      .from(bucketName)
+      .upload('master_archive.json', Buffer.from(JSON.stringify(archiveExport, null, 2)), {
+        contentType: 'application/json',
+        upsert: true
+      });
+  } catch (archErr) {
+    console.warn(`[Supabase] Could not upload master_archive.json to ${bucketName}:`, archErr.message);
+  }
+
+  // Build active index.json snapshot without base64 blobs
+  let dbMap = imageDatabase;
+  if (type === 'video') dbMap = videoDatabase;
+  else if (type === 'audio') dbMap = audioDatabase;
+
+  const indexObj = {};
+  for (const [k, v] of dbMap.entries()) {
+    if (!v) continue;
+    indexObj[k] = { ...stripBase64(v), id: v.id || k, type: resolveMediaType(v, type) };
+  }
+  try {
+    await client.storage
+      .from(bucketName)
+      .upload('index.json', Buffer.from(JSON.stringify(indexObj, null, 2)), {
+        contentType: 'application/json',
+        upsert: true
+      });
+  } catch (idxErr) {
+    console.warn(`[Supabase] Could not upload index.json to ${bucketName}:`, idxErr.message);
+  }
+}
+
+function enqueueBucketMetadataSync(type) {
+  const bucketName = getBucketForType(type);
+  const prev = bucketMetadataSyncQueues.get(bucketName) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(() => syncBucketMetadataToSupabase(type));
+  bucketMetadataSyncQueues.set(bucketName, next);
+  return next;
+}
+
+async function saveRemoteMedia(mediaId, item, localFilePath = null, options = {}) {
+  const type = resolveMediaType(item);
   const bucketName = getBucketForType(type);
   const filename = item.filename || `${mediaId}.${type === 'video' ? 'mp4' : type === 'audio' ? 'mp3' : 'jpg'}`;
 
@@ -620,12 +709,16 @@ async function saveRemoteMedia(mediaId, item, localFilePath = null) {
     type: type,
     size: Number(item.size) || existingArchive.size || 0,
     uploadedAt: item.uploadedAt || existingArchive.uploadedAt || new Date().toISOString(),
-    base64: base64Data || existingArchive.base64 || null,
+    base64: base64Data || (typeof existingArchive.base64 === 'string' ? existingArchive.base64 : null) || null,
     permanent: true,
     archived: false
   };
   masterArchive.set(mediaId, archiveItem);
   saveMasterArchive();
+
+  // Keep active DB clean (no base64 blob inside index.json)
+  const dbMap = type === 'video' ? videoDatabase : (type === 'audio' ? audioDatabase : imageDatabase);
+  dbMap.set(mediaId, stripBase64(archiveItem));
 
   // 2. TIER 2: Supabase Cloud Storage & Database Persistence
   const client = getOrCreateSupabase();
@@ -652,7 +745,11 @@ async function saveRemoteMedia(mediaId, item, localFilePath = null) {
               item.url = pubData.publicUrl;
               archiveItem.url = pubData.publicUrl;
               masterArchive.set(mediaId, archiveItem);
+              dbMap.set(mediaId, stripBase64(archiveItem));
               saveMasterArchive();
+              if (type === 'video') saveVideoIndex();
+              else if (type === 'audio') saveAudioIndex();
+              else saveImageIndex();
             }
             console.log(`[Supabase] Uploaded ${type} "${item.name}" to bucket "${bucketName}"`);
           } else {
@@ -663,45 +760,20 @@ async function saveRemoteMedia(mediaId, item, localFilePath = null) {
         }
       }
 
-      // Upload master_archive.json to cloud storage for indestructible backup
-      try {
-        const archiveExport = {};
-        for (const [k, v] of masterArchive.entries()) {
-          // Export metadata without gigantic base64 blobs in index to keep payload nimble
-          archiveExport[k] = { ...v, base64: v.base64 ? true : false };
-        }
-        await client.storage
-          .from(bucketName)
-          .upload('master_archive.json', Buffer.from(JSON.stringify(archiveExport, null, 2)), {
-            contentType: 'application/json',
-            upsert: true
-          });
-      } catch (archErr) {}
+      if (!options.skipMetadataSync) {
+        await enqueueBucketMetadataSync(type);
+      }
 
-      // Persist active library index.json
-      try {
-        let dbMap = imageDatabase;
-        if (type === 'video') dbMap = videoDatabase;
-        else if (type === 'audio') dbMap = audioDatabase;
-        const indexObj = Object.fromEntries(dbMap);
-        await client.storage
-          .from(bucketName)
-          .upload('index.json', Buffer.from(JSON.stringify(indexObj, null, 2)), {
-            contentType: 'application/json',
-            upsert: true
-          });
-      } catch (idxErr) {}
-
-      // Upsert to Supabase database table `media`
+      // Upsert to Supabase database table `media` if configured
       try {
         await client.from('media').upsert({
           id: mediaId,
           name: item.name || '',
-          url: item.url || '',
+          url: archiveItem.url || '',
           filename: filename,
           type: type,
-          uploaded_at: item.uploadedAt ? (item.uploadedAt instanceof Date ? item.uploadedAt.toISOString() : String(item.uploadedAt)) : new Date().toISOString(),
-          size: Number(item.size) || 0
+          uploaded_at: archiveItem.uploadedAt instanceof Date ? archiveItem.uploadedAt.toISOString() : String(archiveItem.uploadedAt),
+          size: Number(archiveItem.size) || 0
         }, { onConflict: 'id' });
       } catch (dbErr) {}
     } catch (error) {
@@ -719,22 +791,12 @@ async function deleteRemoteMedia(mediaId) {
     saveMasterArchive();
   }
 
-  // Update remote index.json in Supabase so active view stays in sync, but cloud file is PRESERVED
+  // Update remote index.json & master_archive.json in Supabase sequentially, keeping physical file preserved
   const client = getOrCreateSupabase();
   if (client && item) {
     try {
-      const type = item.type || 'image';
-      const bucketName = getBucketForType(type);
-      let dbMap = imageDatabase;
-      if (type === 'video') dbMap = videoDatabase;
-      else if (type === 'audio') dbMap = audioDatabase;
-      const indexObj = Object.fromEntries(dbMap);
-      await client.storage
-        .from(bucketName)
-        .upload('index.json', Buffer.from(JSON.stringify(indexObj, null, 2)), {
-          contentType: 'application/json',
-          upsert: true
-        });
+      const type = resolveMediaType(item);
+      await enqueueBucketMetadataSync(type);
       console.log(`[Supabase] Media ${mediaId} archived in active view; permanent cloud file preserved.`);
     } catch (e) {}
   }
@@ -877,6 +939,22 @@ function normalizeMediaUrl(rawUrl) {
   return url;
 }
 
+async function listAllBucketFiles(client, bucket) {
+  const all = [];
+  let offset = 0;
+  const pageSize = 1000;
+  while (true) {
+    const { data: files, error } = await client.storage
+      .from(bucket)
+      .list('', { limit: pageSize, offset });
+    if (error || !Array.isArray(files) || files.length === 0) break;
+    all.push(...files);
+    if (files.length < pageSize) break;
+    offset += files.length;
+  }
+  return all;
+}
+
 async function loadRemoteIndexes(force = false) {
   const client = getOrCreateSupabase();
   if (!client) {
@@ -891,10 +969,69 @@ async function loadRemoteIndexes(force = false) {
       { bucket: 'videos', type: 'video', db: videoDatabase },
       { bucket: 'audio', type: 'audio', db: audioDatabase }
     ];
+    const remoteIndexCounts = { images: 0, videos: 0, audio: 0 };
+    const remoteArchiveCounts = { images: 0, videos: 0, audio: 0 };
 
+    // 1. Download master_archive.json from all buckets FIRST (highest remote authority for IDs)
+    for (const { bucket, type } of bucketTypes) {
+      try {
+        const { data: archBlob } = await client.storage.from(bucket).download('master_archive.json');
+        if (archBlob) {
+          const parsedArch = JSON.parse(await archBlob.text());
+          remoteArchiveCounts[bucket] = Object.keys(parsedArch || {}).length;
+          Object.entries(parsedArch || {}).forEach(([id, item]) => {
+            if (!item || (!item.filename && !item.url)) return;
+            if (id.startsWith('image-1794') || id.startsWith('audio-1794') || id.startsWith('video-1794')) return;
+            const resolvedType = resolveMediaType(item, type);
+            const existing = masterArchive.get(id);
+            const merged = {
+              ...stripBase64(item),
+              id: item.id || id,
+              type: resolvedType,
+              base64: existing && typeof existing.base64 === 'string' ? existing.base64 : null,
+              permanent: true,
+              archived: Boolean(existing ? existing.archived : item.archived)
+            };
+            masterArchive.set(id, merged);
+            totalLoaded++;
+          });
+        }
+      } catch (mErr) {}
+    }
+
+    // 2. Check if media table exists in Supabase DB
+    try {
+      const { data: rows } = await client.from('media').select('*');
+      if (Array.isArray(rows)) {
+        rows.forEach(row => {
+          const id = String(row.id);
+          const rowType = resolveMediaType(row);
+          const existingArch = masterArchive.get(id);
+          const item = {
+            id,
+            name: String(row.name || existingArch?.name || id),
+            url: row.url || existingArch?.url || '',
+            filename: row.filename || existingArch?.filename || `${id}.${rowType === 'video' ? 'mp4' : rowType === 'audio' ? 'mp3' : 'jpg'}`,
+            type: rowType,
+            uploadedAt: row.uploaded_at || existingArch?.uploadedAt || new Date().toISOString(),
+            size: Number(row.size) || existingArch?.size || 0,
+            permanent: true,
+            archived: Boolean(existingArch?.archived)
+          };
+          masterArchive.set(id, { ...item, base64: existingArch?.base64 || null });
+          if (!item.archived) {
+            if (rowType === 'video') videoDatabase.set(id, stripBase64(item));
+            else if (rowType === 'audio') audioDatabase.set(id, stripBase64(item));
+            else imageDatabase.set(id, stripBase64(item));
+          }
+          totalLoaded++;
+        });
+      }
+    } catch (e) {}
+
+    // 3. Download index.json from each bucket using resolveMediaType
     for (const { bucket, type, db } of bucketTypes) {
       try {
-        // A. Check if index.json exists in bucket
         const { data: indexBlob, error: indexErr } = await client.storage
           .from(bucket)
           .download('index.json');
@@ -903,29 +1040,40 @@ async function loadRemoteIndexes(force = false) {
           try {
             const text = await indexBlob.text();
             const entries = JSON.parse(text);
-            Object.entries(entries).forEach(([id, item]) => {
-              if (item && (item.filename || item.url)) {
-                if (id.startsWith('image-1794') || id.startsWith('audio-1794') || id.startsWith('video-1794')) return;
-                const itType = inferMediaType(item.name, item.filename, item.url || '');
-                if (itType !== type) return;
-                db.set(id, item);
-                masterArchive.set(id, item);
-                totalLoaded++;
+            remoteIndexCounts[bucket] = Object.keys(entries || {}).length;
+            Object.entries(entries || {}).forEach(([id, item]) => {
+              if (!item || (!item.filename && !item.url)) return;
+              if (id.startsWith('image-1794') || id.startsWith('audio-1794') || id.startsWith('video-1794')) return;
+              const itType = resolveMediaType(item, type);
+              if (itType !== type) return;
+              const existingArch = masterArchive.get(id);
+              const normalized = { ...stripBase64(item), id: item.id || id, type: itType, permanent: true, archived: Boolean(existingArch?.archived) };
+              if (!existingArch) {
+                masterArchive.set(id, { ...normalized, base64: null });
               }
+              if (!normalized.archived) {
+                db.set(id, stripBase64(normalized));
+              }
+              totalLoaded++;
             });
           } catch (jsonErr) {}
         }
+      } catch (idxErr) {}
+    }
 
-        // B. Also list files directly from the bucket
-        const { data: files, error: listErr } = await client.storage
-          .from(bucket)
-          .list();
+    // 4. Paginated bucket file listing AFTER master_archive & index.json are loaded (prevents ID churn)
+    for (const { bucket, type, db } of bucketTypes) {
+      try {
+        const files = await listAllBucketFiles(client, bucket);
+        if (Array.isArray(files) && files.length > 0) {
+          const knownFilenames = new Set([
+            ...Array.from(db.values()).map(m => m && m.filename).filter(Boolean),
+            ...Array.from(masterArchive.values()).filter(m => m && resolveMediaType(m, type) === type).map(m => m.filename).filter(Boolean)
+          ]);
 
-        if (!listErr && Array.isArray(files)) {
-          const existingFilenames = new Set(Array.from(db.values()).map(m => m.filename));
           files.forEach(file => {
             if (!file.name || file.name === 'index.json' || file.name === '_index.json' || file.name === 'master_archive.json' || file.name === 'scores.json' || file.name.startsWith('.')) return;
-            if (existingFilenames.has(file.name)) return;
+            if (knownFilenames.has(file.name)) return;
 
             const { data: pubData } = client.storage.from(bucket).getPublicUrl(file.name);
             const pubUrl = pubData?.publicUrl || `/${type === 'audio' ? 'audio' : type + 's'}/${encodeURIComponent(file.name)}`;
@@ -937,75 +1085,30 @@ async function loadRemoteIndexes(force = false) {
               filename: file.name,
               type: type,
               uploadedAt: file.created_at || new Date().toISOString(),
-              size: file.metadata?.size || 0
+              size: file.metadata?.size || 0,
+              permanent: true,
+              archived: false
             };
-            db.set(mediaId, mediaItem);
-            masterArchive.set(mediaId, mediaItem);
-            existingFilenames.add(file.name);
+            db.set(mediaId, stripBase64(mediaItem));
+            masterArchive.set(mediaId, { ...mediaItem, base64: null });
+            knownFilenames.add(file.name);
             totalLoaded++;
           });
         }
-        // C. Check master_archive.json in bucket for complete permanent history
-        try {
-          const { data: archBlob } = await client.storage.from(bucket).download('master_archive.json');
-          if (archBlob) {
-            const parsedArch = JSON.parse(await archBlob.text());
-            Object.entries(parsedArch).forEach(([id, item]) => {
-              if (item && item.filename) {
-                if (!masterArchive.has(id)) {
-                  masterArchive.set(id, item);
-                }
-                const itType = inferMediaType(item.name, item.filename, item.url || '');
-                if (itType === 'video' && !videoDatabase.has(id)) videoDatabase.set(id, item);
-                else if (itType === 'audio' && !audioDatabase.has(id)) audioDatabase.set(id, item);
-                else if (itType === 'image' && !imageDatabase.has(id)) imageDatabase.set(id, item);
-                totalLoaded++;
-              }
-            });
-          }
-        } catch (mErr) {}
-      } catch (bucketErr) {
-        // Individual bucket error is non-fatal
-      }
+      } catch (bucketErr) {}
     }
 
-    // D. Also check if media table exists in Supabase DB
-    try {
-      const { data: rows } = await client.from('media').select('*');
-      if (Array.isArray(rows)) {
-        rows.forEach(row => {
-          const id = String(row.id);
-          let rowType = String(row.type || '').toLowerCase();
-          if (!['image', 'video', 'audio'].includes(rowType)) {
-            rowType = inferMediaType(row.name, row.filename, row.url);
-          }
-          const item = {
-            id,
-            name: String(row.name || id),
-            url: row.url || '',
-            filename: row.filename || `${id}.${rowType === 'video' ? 'mp4' : rowType === 'audio' ? 'mp3' : 'jpg'}`,
-            type: rowType,
-            uploadedAt: row.uploaded_at || new Date().toISOString(),
-            size: Number(row.size) || 0
-          };
-          if (!masterArchive.has(id)) masterArchive.set(id, item);
-          if (rowType === 'video') videoDatabase.set(id, item);
-          else if (rowType === 'audio') audioDatabase.set(id, item);
-          else imageDatabase.set(id, item);
-          totalLoaded++;
-        });
-      }
-    } catch (e) {}
-
-    // E. Synchronize from local Master Archive so offline-persisted media is always active
+    // 5. Synchronize non-archived local Master Archive entries into active DBs (stripped of base64)
     masterArchive.forEach((item, id) => {
-      if (item && item.filename) {
-        const itType = inferMediaType(item.name, item.filename, item.url || '');
-        if (itType === 'video' && !videoDatabase.has(id)) videoDatabase.set(id, item);
-        else if (itType === 'audio' && !audioDatabase.has(id)) audioDatabase.set(id, item);
-        else if (itType === 'image' && !imageDatabase.has(id)) imageDatabase.set(id, item);
-        totalLoaded++;
-      }
+      if (!item || (!item.filename && !item.url)) return;
+      if (id.startsWith('image-1794') || id.startsWith('audio-1794') || id.startsWith('video-1794')) return;
+      if (item.archived) return;
+      const itType = resolveMediaType(item);
+      const cleanItem = { ...stripBase64(item), id: item.id || id, type: itType };
+      if (itType === 'video' && !videoDatabase.has(id)) videoDatabase.set(id, cleanItem);
+      else if (itType === 'audio' && !audioDatabase.has(id)) audioDatabase.set(id, cleanItem);
+      else if (itType === 'image' && !imageDatabase.has(id)) imageDatabase.set(id, cleanItem);
+      totalLoaded++;
     });
 
     purgeStaleDynamicKeys();
@@ -1014,6 +1117,14 @@ async function loadRemoteIndexes(force = false) {
     saveVideoIndex();
     saveAudioIndex();
     lastRemoteIndexesFetchTime = Date.now();
+
+    // 6. Heal any out-of-date remote bucket index.json or master_archive.json (e.g. incomplete audio/index.json)
+    for (const { bucket, type, db } of bucketTypes) {
+      if (remoteIndexCounts[bucket] < db.size || remoteArchiveCounts[bucket] < masterArchive.size) {
+        enqueueBucketMetadataSync(type).catch(() => {});
+      }
+    }
+
     if (totalLoaded > 0) {
       console.log(`[Supabase] Loaded ${totalLoaded} media records from Supabase & Master Archive`);
     }
@@ -1052,9 +1163,13 @@ function loadImageIndex() {
   try {
     const entries = JSON.parse(fs.readFileSync(imageIndexPath, 'utf8'));
     Object.entries(entries).forEach(([imageId, image]) => {
-      if (image && image.filename) {
-        const itType = inferMediaType(image.name, image.filename, image.url || '');
-        if (itType === 'image') imageDatabase.set(imageId, image);
+      if (image && (image.filename || image.url)) {
+        const itType = resolveMediaType(image, 'image');
+        if (itType === 'image') {
+          const clean = { ...stripBase64(image), id: image.id || imageId, type: 'image' };
+          imageDatabase.set(imageId, clean);
+          if (!masterArchive.has(imageId)) masterArchive.set(imageId, { ...clean, permanent: true, archived: false });
+        }
       }
     });
   } catch (error) {
@@ -1064,7 +1179,10 @@ function loadImageIndex() {
   try {
     if (fs.existsSync(imagesDir)) {
       const diskFiles = fs.readdirSync(imagesDir);
-      const existingFilenames = new Set(Array.from(imageDatabase.values()).map(img => img.filename));
+      const existingFilenames = new Set([
+        ...Array.from(imageDatabase.values()).map(img => img.filename),
+        ...Array.from(masterArchive.values()).filter(m => m && resolveMediaType(m) === 'image').map(m => m.filename)
+      ].filter(Boolean));
       diskFiles.forEach(file => {
         if (file === 'index.json' || file === '_index.json' || file === 'master_archive.json' || file === 'scores.json' || file.startsWith('.') || existingFilenames.has(file)) return;
         const filePath = path.join(imagesDir, file);
@@ -1081,7 +1199,7 @@ function loadImageIndex() {
           size: stats.size
         };
         imageDatabase.set(imageId, item);
-        masterArchive.set(imageId, item);
+        masterArchive.set(imageId, { ...item, permanent: true, archived: false });
         existingFilenames.add(file);
       });
       saveImageIndex();
@@ -1095,7 +1213,10 @@ function loadImageIndex() {
     const assetsDir = path.join(__dirname, 'public', 'assets', 'aistudio');
     if (fs.existsSync(assetsDir)) {
       const diskFiles = fs.readdirSync(assetsDir);
-      const existingFilenames = new Set(Array.from(imageDatabase.values()).map(img => img.filename));
+      const existingFilenames = new Set([
+        ...Array.from(imageDatabase.values()).map(img => img.filename),
+        ...Array.from(masterArchive.values()).filter(m => m && resolveMediaType(m) === 'image').map(m => m.filename)
+      ].filter(Boolean));
       diskFiles.forEach(file => {
         if (file.startsWith('.') || existingFilenames.has(file)) return;
         const filePath = path.join(assetsDir, file);
@@ -1112,7 +1233,7 @@ function loadImageIndex() {
           size: stats.size
         };
         imageDatabase.set(imageId, item);
-        masterArchive.set(imageId, item);
+        masterArchive.set(imageId, { ...item, permanent: true, archived: false });
         existingFilenames.add(file);
       });
       saveImageIndex();
@@ -1130,9 +1251,13 @@ function loadVideoIndex() {
   try {
     const entries = JSON.parse(fs.readFileSync(videoIndexPath, 'utf8'));
     Object.entries(entries).forEach(([videoId, video]) => {
-      if (video && video.filename) {
-        const itType = inferMediaType(video.name, video.filename, video.url || '');
-        if (itType === 'video') videoDatabase.set(videoId, video);
+      if (video && (video.filename || video.url)) {
+        const itType = resolveMediaType(video, 'video');
+        if (itType === 'video') {
+          const clean = { ...stripBase64(video), id: video.id || videoId, type: 'video' };
+          videoDatabase.set(videoId, clean);
+          if (!masterArchive.has(videoId)) masterArchive.set(videoId, { ...clean, permanent: true, archived: false });
+        }
       }
     });
   } catch (error) {
@@ -1141,7 +1266,10 @@ function loadVideoIndex() {
   try {
     if (fs.existsSync(videosDir)) {
       const diskFiles = fs.readdirSync(videosDir);
-      const existingFilenames = new Set(Array.from(videoDatabase.values()).map(v => v.filename));
+      const existingFilenames = new Set([
+        ...Array.from(videoDatabase.values()).map(v => v.filename),
+        ...Array.from(masterArchive.values()).filter(m => m && resolveMediaType(m) === 'video').map(m => m.filename)
+      ].filter(Boolean));
       diskFiles.forEach(file => {
         if (file === 'index.json' || file === '_index.json' || file.startsWith('.') || existingFilenames.has(file)) return;
         const filePath = path.join(videosDir, file);
@@ -1158,7 +1286,7 @@ function loadVideoIndex() {
           size: stats.size
         };
         videoDatabase.set(videoId, item);
-        masterArchive.set(videoId, item);
+        masterArchive.set(videoId, { ...item, permanent: true, archived: false });
         existingFilenames.add(file);
       });
       saveVideoIndex();
@@ -1178,9 +1306,13 @@ function loadAudioIndex() {
   try {
     const entries = JSON.parse(fs.readFileSync(audioIndexPath, 'utf8'));
     Object.entries(entries).forEach(([audioId, audio]) => {
-      if (audio && audio.filename) {
-        const itType = inferMediaType(audio.name, audio.filename, audio.url || '');
-        if (itType === 'audio') audioDatabase.set(audioId, audio);
+      if (audio && (audio.filename || audio.url)) {
+        const itType = resolveMediaType(audio, 'audio');
+        if (itType === 'audio') {
+          const clean = { ...stripBase64(audio), id: audio.id || audioId, type: 'audio' };
+          audioDatabase.set(audioId, clean);
+          if (!masterArchive.has(audioId)) masterArchive.set(audioId, { ...clean, permanent: true, archived: false });
+        }
       }
     });
   } catch (error) {
@@ -1189,7 +1321,10 @@ function loadAudioIndex() {
   try {
     if (fs.existsSync(audioDir)) {
       const diskFiles = fs.readdirSync(audioDir);
-      const existingFilenames = new Set(Array.from(audioDatabase.values()).map(a => a.filename));
+      const existingFilenames = new Set([
+        ...Array.from(audioDatabase.values()).map(a => a.filename),
+        ...Array.from(masterArchive.values()).filter(m => m && resolveMediaType(m) === 'audio').map(m => m.filename)
+      ].filter(Boolean));
       diskFiles.forEach(file => {
         if (file === 'index.json' || file === '_index.json' || file.startsWith('.') || existingFilenames.has(file)) return;
         const filePath = path.join(audioDir, file);
@@ -1206,7 +1341,7 @@ function loadAudioIndex() {
           size: stats.size
         };
         audioDatabase.set(audioId, item);
-        masterArchive.set(audioId, item);
+        masterArchive.set(audioId, { ...item, permanent: true, archived: false });
         existingFilenames.add(file);
       });
       saveAudioIndex();
@@ -1258,7 +1393,7 @@ const defaultKbcAudioFiles = [
   { file: 'correct answer.wav', id: 'audio-correct-answer', name: 'Correct Answer Bell' }
 ];
 
-async function seedDefaultAudioFiles() {
+function seedDefaultAudioFilesLocal() {
   if (!fs.existsSync(audioDir)) fs.mkdirSync(audioDir, { recursive: true });
   for (const item of defaultKbcAudioFiles) {
     const rootPath = path.join(__dirname, item.file);
@@ -1271,7 +1406,7 @@ async function seedDefaultAudioFiles() {
           console.warn('Could not copy default audio file:', item.file, copyErr.message);
         }
       }
-      if (!audioDatabase.has(item.id)) {
+      if (!audioDatabase.has(item.id) && !masterArchive.get(item.id)?.archived) {
         const stats = fs.existsSync(destPath) ? fs.statSync(destPath) : fs.statSync(rootPath);
         const audioItem = {
           id: item.id,
@@ -1283,13 +1418,34 @@ async function seedDefaultAudioFiles() {
           size: stats.size
         };
         audioDatabase.set(item.id, audioItem);
-        saveRemoteMedia(item.id, audioItem, destPath).catch(() => {});
+        if (!masterArchive.has(item.id)) {
+          masterArchive.set(item.id, { ...audioItem, permanent: true, archived: false });
+        }
       }
     }
   }
   saveAudioIndex();
+  saveMasterArchive();
 }
-seedDefaultAudioFiles().catch(e => console.warn('Could not seed default audio files:', e.message));
+
+async function syncDefaultAudioFilesToRemote() {
+  const client = getOrCreateSupabase();
+  if (!client) return;
+  let uploadedAny = false;
+  for (const item of defaultKbcAudioFiles) {
+    const destPath = path.join(audioDir, item.file);
+    const entry = audioDatabase.get(item.id);
+    if (entry && fs.existsSync(destPath) && (!entry.url || !entry.url.startsWith('http'))) {
+      await saveRemoteMedia(item.id, entry, destPath, { skipMetadataSync: true });
+      uploadedAny = true;
+    }
+  }
+  if (uploadedAny) {
+    await enqueueBucketMetadataSync('audio');
+  }
+}
+
+seedDefaultAudioFilesLocal();
 
 function saveScoreDatabase() {
   fs.writeFileSync(scoreDatabasePath, JSON.stringify(scoreDatabase, null, 2));
@@ -1580,10 +1736,20 @@ app.post('/api/images/upload', upload.array('images', 100), async (req, res, nex
   }
 
   try {
+    await ensureRemoteIndexesLoaded();
     const uploadedImages = [];
-    for (const file of req.files) {
+    const remoteTasks = [];
+    let preferredIds = [];
+    try {
+      if (req.body && req.body.preferredIds) {
+        preferredIds = JSON.parse(req.body.preferredIds);
+      }
+    } catch (e) {}
+
+    req.files.forEach((file, idx) => {
       const stored = storeUploadedMedia('/images', file);
-      const imageId = createImageId(stored.filename);
+      const preferredId = Array.isArray(preferredIds) ? (preferredIds[idx] || '') : '';
+      const imageId = createImageId(stored.filename, preferredId);
       const mediaItem = {
         id: imageId,
         name: file.originalname,
@@ -1591,22 +1757,30 @@ app.post('/api/images/upload', upload.array('images', 100), async (req, res, nex
         filename: stored.filename,
         type: 'image',
         uploadedAt: new Date().toISOString(),
-        size: file.size
+        size: file.size,
+        permanent: true,
+        archived: false
       };
-      imageDatabase.set(imageId, mediaItem);
+      imageDatabase.set(imageId, stripBase64(mediaItem));
       masterArchive.set(imageId, mediaItem);
-      saveRemoteMedia(imageId, mediaItem, path.join(imagesDir, file.filename)).catch(err => {
-        console.warn(`[Supabase] Image remote save notice for ${imageId}:`, err.message);
-      });
+      remoteTasks.push(
+        saveRemoteMedia(imageId, mediaItem, path.join(imagesDir, file.filename), { skipMetadataSync: true }).catch(err => {
+          console.warn(`[Supabase] Image remote save notice for ${imageId}:`, err.message);
+        })
+      );
       uploadedImages.push({
         imageId,
         url: stored.url,
         name: file.originalname,
         size: file.size
       });
-    }
+    });
 
     saveImageIndex();
+    saveMasterArchive();
+    Promise.all(remoteTasks)
+      .then(() => enqueueBucketMetadataSync('image'))
+      .catch(() => {});
 
     res.json({
       success: true,
@@ -1649,6 +1823,7 @@ app.get('/api/images/:imageId', async (req, res) => {
 
 // Delete image by ID: Never unlinks file; permanently preserved in storage and master archive
 app.delete('/api/images/:imageId', async (req, res) => {
+  await ensureRemoteIndexesLoaded();
   const { imageId } = req.params;
   const imageData = imageDatabase.get(imageId) || masterArchive.get(imageId);
   if (!imageData) {
@@ -1679,10 +1854,20 @@ app.post('/api/videos/upload', (req, res, next) => {
 }, async (req, res) => {
   if (!req.files || req.files.length === 0) return res.status(400).json({ error: 'No videos uploaded' });
   try {
+    await ensureRemoteIndexesLoaded();
     const videos = [];
-    for (const file of req.files) {
+    const remoteTasks = [];
+    let preferredIds = [];
+    try {
+      if (req.body && req.body.preferredIds) {
+        preferredIds = JSON.parse(req.body.preferredIds);
+      }
+    } catch (e) {}
+
+    req.files.forEach((file, idx) => {
       const stored = storeUploadedMedia('/videos', file);
-      const videoId = createVideoId(stored.filename);
+      const preferredId = Array.isArray(preferredIds) ? (preferredIds[idx] || '') : '';
+      const videoId = createVideoId(stored.filename, preferredId);
       const mediaItem = {
         id: videoId,
         name: file.originalname,
@@ -1690,17 +1875,25 @@ app.post('/api/videos/upload', (req, res, next) => {
         filename: stored.filename,
         type: 'video',
         uploadedAt: new Date().toISOString(),
-        size: file.size
+        size: file.size,
+        permanent: true,
+        archived: false
       };
-      videoDatabase.set(videoId, mediaItem);
+      videoDatabase.set(videoId, stripBase64(mediaItem));
       masterArchive.set(videoId, mediaItem);
-      // Persist to Supabase in background so large video chunks do not delay or time out the client HTTP upload
-      saveRemoteMedia(videoId, mediaItem, path.join(videosDir, file.filename)).catch(remoteErr => {
-        console.warn(`[Supabase] Video remote save notice for ${videoId}:`, remoteErr.message);
-      });
+      remoteTasks.push(
+        saveRemoteMedia(videoId, mediaItem, path.join(videosDir, file.filename), { skipMetadataSync: true }).catch(remoteErr => {
+          console.warn(`[Supabase] Video remote save notice for ${videoId}:`, remoteErr.message);
+        })
+      );
       videos.push({ videoId, name: mediaItem.name, url: mediaItem.url, size: mediaItem.size });
-    }
+    });
     saveVideoIndex();
+    saveMasterArchive();
+    Promise.all(remoteTasks)
+      .then(() => enqueueBucketMetadataSync('video'))
+      .catch(() => {});
+
     res.json({ success: true, message: `${videos.length} video(s) uploaded successfully`, videos });
   } catch (error) {
     console.error('Video upload error:', error);
@@ -1781,6 +1974,7 @@ app.get('/api/videos/:videoId', async (req, res) => {
 
 // Delete video by ID: Never unlinks file; permanently preserved in storage and master archive
 app.delete('/api/videos/:videoId', async (req, res) => {
+  await ensureRemoteIndexesLoaded();
   const video = videoDatabase.get(req.params.videoId) || masterArchive.get(req.params.videoId);
   if (!video) return res.status(404).json({ error: 'Video not found' });
   try {
@@ -1807,10 +2001,20 @@ app.post('/api/audio/upload', (req, res, next) => {
 }, async (req, res) => {
   if (!req.files || req.files.length === 0) return res.status(400).json({ error: 'No audio files uploaded' });
   try {
+    await ensureRemoteIndexesLoaded();
     const audios = [];
-    for (const file of req.files) {
+    const remoteTasks = [];
+    let preferredIds = [];
+    try {
+      if (req.body && req.body.preferredIds) {
+        preferredIds = JSON.parse(req.body.preferredIds);
+      }
+    } catch (e) {}
+
+    req.files.forEach((file, idx) => {
       const stored = storeUploadedMedia('/audio', file);
-      const audioId = createAudioId(stored.filename);
+      const preferredId = Array.isArray(preferredIds) ? (preferredIds[idx] || '') : '';
+      const audioId = createAudioId(stored.filename, preferredId);
       const mediaItem = {
         id: audioId,
         name: file.originalname,
@@ -1818,16 +2022,25 @@ app.post('/api/audio/upload', (req, res, next) => {
         filename: stored.filename,
         type: 'audio',
         uploadedAt: new Date().toISOString(),
-        size: file.size
+        size: file.size,
+        permanent: true,
+        archived: false
       };
-      audioDatabase.set(audioId, mediaItem);
+      audioDatabase.set(audioId, stripBase64(mediaItem));
       masterArchive.set(audioId, mediaItem);
-      saveRemoteMedia(audioId, mediaItem, path.join(audioDir, file.filename)).catch(err => {
-        console.warn(`[Supabase] Audio remote save notice for ${audioId}:`, err.message);
-      });
+      remoteTasks.push(
+        saveRemoteMedia(audioId, mediaItem, path.join(audioDir, file.filename), { skipMetadataSync: true }).catch(err => {
+          console.warn(`[Supabase] Audio remote save notice for ${audioId}:`, err.message);
+        })
+      );
       audios.push({ audioId, name: mediaItem.name, url: mediaItem.url, size: mediaItem.size });
-    }
+    });
     saveAudioIndex();
+    saveMasterArchive();
+    Promise.all(remoteTasks)
+      .then(() => enqueueBucketMetadataSync('audio'))
+      .catch(() => {});
+
     res.json({ success: true, message: `${audios.length} audio file(s) uploaded successfully`, audios });
   } catch (error) {
     console.error('Audio upload error:', error);
@@ -1836,10 +2049,7 @@ app.post('/api/audio/upload', (req, res, next) => {
 });
 
 app.get('/api/audio/list', async (req, res) => {
-  if (req.query.refresh) {
-    loadAudioIndex();
-  }
-  ensureRemoteIndexesLoaded(Boolean(req.query.refresh)).catch(() => {});
+  await ensureRemoteIndexesLoaded(Boolean(req.query.refresh));
   res.json({
     audios: Array.from(audioDatabase.entries()).map(([audioId, data]) => ({
       audioId,
@@ -1869,6 +2079,7 @@ app.get('/api/audio/:audioId', async (req, res) => {
 
 // Delete audio by ID: Never unlinks file; permanently preserved in storage and master archive
 app.delete('/api/audio/:audioId', async (req, res) => {
+  await ensureRemoteIndexesLoaded();
   const audio = audioDatabase.get(req.params.audioId) || masterArchive.get(req.params.audioId);
   if (!audio) return res.status(404).json({ error: 'Audio not found' });
   try {
@@ -1910,15 +2121,16 @@ app.all('/api/media/restore-all', async (req, res) => {
     loadMasterArchive();
     await loadRemoteIndexes(true);
 
-    // 2. Un-archive every historical media record so it reappears in active library
+    // 2. Un-archive every historical media record so it reappears in active library with exact original ID
     let restoredCount = 0;
     masterArchive.forEach((item, id) => {
-      if (item && item.filename) {
+      if (item && (item.filename || item.url)) {
         item.archived = false;
-        const type = item.type || 'image';
-        if (type === 'video') videoDatabase.set(id, item);
-        else if (type === 'audio') audioDatabase.set(id, item);
-        else imageDatabase.set(id, item);
+        const type = resolveMediaType(item);
+        const cleanItem = { ...stripBase64(item), id: item.id || id, type };
+        if (type === 'video') videoDatabase.set(id, cleanItem);
+        else if (type === 'audio') audioDatabase.set(id, cleanItem);
+        else imageDatabase.set(id, cleanItem);
         restoredCount++;
       }
     });
@@ -1927,6 +2139,12 @@ app.all('/api/media/restore-all', async (req, res) => {
     saveImageIndex();
     saveVideoIndex();
     saveAudioIndex();
+
+    Promise.all([
+      enqueueBucketMetadataSync('image'),
+      enqueueBucketMetadataSync('video'),
+      enqueueBucketMetadataSync('audio')
+    ]).catch(() => {});
 
     // 3. Proactively rehydrate files to disk
     await autoRehydrateAllMedia();
@@ -2063,16 +2281,17 @@ app.post('/api/media/import-all', express.json({ limit: '500mb' }), async (req, 
 // Add media via URL or Supabase Storage URL
 app.post('/api/media/add-url', async (req, res) => {
   try {
-    const { url, name, type } = req.body || {};
+    await ensureRemoteIndexesLoaded();
+    const { url, name, type, preferredId } = req.body || {};
     if (!url || !url.trim()) {
       return res.status(400).json({ error: 'Media URL is required' });
     }
     const cleanUrl = normalizeMediaUrl(url);
     const mediaType = ['image', 'video', 'audio'].includes(type) ? type : inferMediaType(name, '', cleanUrl);
-    
+
     const filename = path.basename(cleanUrl.split('?')[0]) || `${mediaType}-${Date.now()}`;
     const displayName = (name && name.trim()) || path.basename(cleanUrl.split('?')[0]) || filename;
-    const mediaId = getPermanentMediaId(mediaType, filename, displayName);
+    const mediaId = getPermanentMediaId(mediaType, filename, displayName, preferredId || '');
 
     const mediaItem = {
       id: mediaId,
@@ -2081,7 +2300,9 @@ app.post('/api/media/add-url', async (req, res) => {
       filename: filename,
       type: mediaType,
       uploadedAt: new Date().toISOString(),
-      size: 0
+      size: 0,
+      permanent: true,
+      archived: false
     };
 
     if (mediaType === 'video') videoDatabase.set(mediaId, mediaItem);
@@ -2941,11 +3162,12 @@ function printServerUrls(message = 'Server running at') {
 
 server.listen(PORT, '0.0.0.0', () => {
   printServerUrls();
-  // Asynchronously load remote indexes, scores, and auto-rehydrate all media to disk
+  // Asynchronously load remote indexes, sync default audio files safely AFTER remote indexes load, and auto-rehydrate media
   Promise.all([
-    Promise.race([loadRemoteIndexes(), new Promise(r => setTimeout(r, 4000))]),
+    Promise.race([ensureRemoteIndexesLoaded(true), new Promise(r => setTimeout(r, 8000))]),
     Promise.race([loadRemoteScores(), new Promise(r => setTimeout(r, 4000))])
-  ]).then(() => {
+  ]).then(async () => {
+    await syncDefaultAudioFilesToRemote().catch(() => {});
     autoRehydrateAllMedia().catch(() => {});
   }).catch(error => {
     console.warn('[Supabase] Non-blocking initial sync notice:', error?.message || error);

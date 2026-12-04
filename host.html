@@ -2332,6 +2332,9 @@ if (window.pdfjsLib) {
     const displayName = image ? image.name : imageId;
     showAppConfirm(`Are you sure you want to delete image "${displayName}" from the library?`, async () => {
       try {
+        if (image && image.name && typeof deleteImageFromVault === 'function') {
+          deleteImageFromVault(image.name);
+        }
         const response = await fetch(`/api/images/${encodeURIComponent(imageId)}`, { method: 'DELETE' });
         if (!response.ok) throw new Error((await response.json()).error || 'Could not delete image');
         if (selectedImageId === imageId) {
@@ -2428,6 +2431,9 @@ if (window.pdfjsLib) {
           if (arrow) arrow.textContent = '▲';
         }
         if (data.images && data.images.length) {
+          if (typeof updateVaultMediaIds === 'function') {
+            updateVaultMediaIds('images', data.images.map(img => ({ name: img.name, mediaId: img.imageId })));
+          }
           selectLibraryImage(data.images[0].imageId);
           showNotification(`${data.images.length} image(s) uploaded & selected!`, false);
         }
@@ -2648,6 +2654,9 @@ if (window.pdfjsLib) {
     const displayName = video ? video.name : videoId;
     showAppConfirm(`Are you sure you want to delete video "${displayName}" from the library?`, async () => {
       try {
+        if (video && video.name && typeof deleteVideoFromVault === 'function') {
+          deleteVideoFromVault(video.name);
+        }
         const response = await fetch(`/api/videos/${encodeURIComponent(videoId)}`, { method: 'DELETE' });
         if (!response.ok) throw new Error('Could not delete video.');
         if (selectedVideoId === videoId || currentQuestionVideoId === videoId) {
@@ -2738,6 +2747,9 @@ if (window.pdfjsLib) {
 
         await refreshVideoLibrary();
         if (data.videos && data.videos.length) {
+          if (typeof updateVaultMediaIds === 'function') {
+            updateVaultMediaIds('videos', data.videos.map(v => ({ name: v.name, mediaId: v.videoId })));
+          }
           selectLibraryVideo(data.videos[0].videoId);
           showNotification(`Video "${data.videos[0].name}" uploaded & ready!`, false);
         }
@@ -2902,7 +2914,7 @@ if (window.pdfjsLib) {
     });
   }
 
-  async function saveMediaToVault(type, file) {
+  async function saveMediaToVault(type, file, mediaId = null) {
     try {
       const storeName = (type === 'image' || type === 'images') ? 'images'
         : (type === 'video' || type === 'videos') ? 'videos'
@@ -2914,6 +2926,7 @@ if (window.pdfjsLib) {
         size: file.size,
         type: file.type,
         blob: file,
+        mediaId: mediaId || null,
         savedAt: Date.now()
       });
       return new Promise((res) => {
@@ -2924,6 +2937,29 @@ if (window.pdfjsLib) {
       console.warn(`[Media Vault] Save error for ${type}:`, e);
       return false;
     }
+  }
+
+  async function updateVaultMediaIds(type, entries) {
+    if (!Array.isArray(entries) || !entries.length) return;
+    try {
+      const storeName = (type === 'image' || type === 'images') ? 'images'
+        : (type === 'video' || type === 'videos') ? 'videos'
+        : 'audios';
+      const db = await openMediaVaultDB();
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      entries.forEach(({ name, mediaId }) => {
+        if (!name || !mediaId) return;
+        const getReq = store.get(name);
+        getReq.onsuccess = () => {
+          const rec = getReq.result;
+          if (rec) {
+            rec.mediaId = mediaId;
+            store.put(rec);
+          }
+        };
+      });
+    } catch (e) {}
   }
 
   async function saveAudioToVault(file) { return saveMediaToVault('audios', file); }
@@ -2943,6 +2979,8 @@ if (window.pdfjsLib) {
     }
   }
 
+  async function deleteImageFromVault(name) { return deleteMediaFromVault('images', name); }
+  async function deleteVideoFromVault(name) { return deleteMediaFromVault('videos', name); }
   async function deleteAudioFromVault(name) { return deleteMediaFromVault('audios', name); }
 
   let isSyncingMediaVault = false;
@@ -2951,6 +2989,32 @@ if (window.pdfjsLib) {
     if (isSyncingMediaVault) return;
     isSyncingMediaVault = true;
     try {
+      // Always fetch authoritative server libraries & permanent archive FIRST to avoid stale/empty array duplicate uploads
+      const [imgRes, vidRes, audRes, archRes] = await Promise.all([
+        fetch('/api/images/list'),
+        fetch('/api/videos/list'),
+        fetch('/api/audio/list'),
+        fetch('/api/media/archive/list')
+      ]);
+      if (!imgRes.ok || !vidRes.ok || !audRes.ok || !archRes.ok) {
+        return;
+      }
+      const [imgData, vidData, audData, archData] = await Promise.all([
+        imgRes.json(),
+        vidRes.json(),
+        audRes.json(),
+        archRes.json()
+      ]);
+
+      const serverImages = Array.isArray(imgData.images) ? imgData.images : [];
+      const serverVideos = Array.isArray(vidData.videos) ? vidData.videos : [];
+      const serverAudios = Array.isArray(audData.audios) ? audData.audios : [];
+      const archiveItems = Array.isArray(archData.items) ? archData.items : [];
+
+      imageLibrary = serverImages;
+      videoLibrary = serverVideos;
+      audioLibrary = serverAudios;
+
       const db = await openMediaVaultDB();
 
       const getStoreItems = (storeName) => new Promise((res) => {
@@ -2991,37 +3055,77 @@ if (window.pdfjsLib) {
 
       let uploadedAny = false;
 
+      const buildKnownSets = (activeList, activeIdKey, mediaType) => {
+        const names = new Set(activeList.map(i => i.name).filter(Boolean));
+        const ids = new Set(activeList.map(i => i[activeIdKey]).filter(Boolean));
+        archiveItems.forEach(a => {
+          if (a && (!a.type || a.type === mediaType)) {
+            if (a.name) names.add(a.name);
+            if (a.id) ids.add(a.id);
+          }
+        });
+        return { names, ids };
+      };
+
+      const isMissingFromServer = (item, known) => {
+        if (!item || !item.blob) return false;
+        if (item.mediaId && known.ids.has(item.mediaId)) return false;
+        if (item.name && known.names.has(item.name)) return false;
+        return true;
+      };
+
       // 1. Sync Images
-      const currentServerImages = new Set(imageLibrary.map(i => i.name));
-      const missingImages = vaultImages.filter(item => !currentServerImages.has(item.name) && item.blob);
+      const knownImages = buildKnownSets(serverImages, 'imageId', 'image');
+      const missingImages = vaultImages.filter(item => isMissingFromServer(item, knownImages));
       if (missingImages.length > 0) {
         if (userTriggered) showNotification(`⚡ Local Vault se ${missingImages.length} Image(s) restore ho rahi hain…`, false);
         const fd = new FormData();
         missingImages.forEach(item => fd.append('images', item.blob, item.name));
+        fd.append('preferredIds', JSON.stringify(missingImages.map(item => item.mediaId || '')));
         const res = await fetch('/api/images/upload', { method: 'POST', body: fd });
-        if (res.ok) uploadedAny = true;
+        if (res.ok) {
+          const upData = await res.json().catch(() => ({}));
+          if (Array.isArray(upData.images)) {
+            updateVaultMediaIds('images', upData.images.map(img => ({ name: img.name, mediaId: img.imageId })));
+          }
+          uploadedAny = true;
+        }
       }
 
       // 2. Sync Videos
-      const currentServerVideos = new Set(videoLibrary.map(v => v.name));
-      const missingVideos = vaultVideos.filter(item => !currentServerVideos.has(item.name) && item.blob);
+      const knownVideos = buildKnownSets(serverVideos, 'videoId', 'video');
+      const missingVideos = vaultVideos.filter(item => isMissingFromServer(item, knownVideos));
       if (missingVideos.length > 0) {
         if (userTriggered) showNotification(`⚡ Local Vault se ${missingVideos.length} Video(s) restore ho rahi hain…`, false);
         const fd = new FormData();
         missingVideos.forEach(item => fd.append('videos', item.blob, item.name));
+        fd.append('preferredIds', JSON.stringify(missingVideos.map(item => item.mediaId || '')));
         const res = await fetch('/api/videos/upload', { method: 'POST', body: fd });
-        if (res.ok) uploadedAny = true;
+        if (res.ok) {
+          const upData = await res.json().catch(() => ({}));
+          if (Array.isArray(upData.videos)) {
+            updateVaultMediaIds('videos', upData.videos.map(v => ({ name: v.name, mediaId: v.videoId })));
+          }
+          uploadedAny = true;
+        }
       }
 
       // 3. Sync Audios
-      const currentServerAudios = new Set(audioLibrary.map(a => a.name));
-      const missingAudios = vaultAudios.filter(item => !currentServerAudios.has(item.name) && item.blob);
+      const knownAudios = buildKnownSets(serverAudios, 'audioId', 'audio');
+      const missingAudios = vaultAudios.filter(item => isMissingFromServer(item, knownAudios));
       if (missingAudios.length > 0) {
         if (userTriggered) showNotification(`⚡ Local Vault se ${missingAudios.length} Audio(s) restore ho rahi hain…`, false);
         const fd = new FormData();
         missingAudios.forEach(item => fd.append('audios', item.blob, item.name));
+        fd.append('preferredIds', JSON.stringify(missingAudios.map(item => item.mediaId || '')));
         const res = await fetch('/api/audio/upload', { method: 'POST', body: fd });
-        if (res.ok) uploadedAny = true;
+        if (res.ok) {
+          const upData = await res.json().catch(() => ({}));
+          if (Array.isArray(upData.audios)) {
+            updateVaultMediaIds('audios', upData.audios.map(a => ({ name: a.name, mediaId: a.audioId })));
+          }
+          uploadedAny = true;
+        }
       }
 
       if (uploadedAny) {
@@ -3297,6 +3401,9 @@ if (window.pdfjsLib) {
 
         await refreshAudioLibrary(false);
         if (data.audios && data.audios.length) {
+          if (typeof updateVaultMediaIds === 'function') {
+            updateVaultMediaIds('audios', data.audios.map(a => ({ name: a.name, mediaId: a.audioId })));
+          }
           selectLibraryAudio(data.audios[0].audioId);
           showNotification(`Audio "${data.audios[0].name}" uploaded & selected!`, false);
         }
