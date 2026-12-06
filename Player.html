@@ -976,6 +976,8 @@
   let winPopupTimeout;
   let currentVideoId = null;
   let currentAudioId = null;
+  let isVideoReplayMode = false;
+  let isAudioReplayMode = false;
   let videoEndedNotificationTimer;
   let videoEndedNotificationHideTimer;
   let audioEndedNotificationTimer;
@@ -1338,6 +1340,7 @@
 
   function showVideoPopup(video) {
     const popup = document.getElementById('videoQuestionPopup');
+    const titleEl = popup ? popup.querySelector('h2') : null;
     const player = document.getElementById('questionVideo');
     const playFallbackBtn = document.getElementById('playVideoFallback');
     const unmuteBtn = document.getElementById('unmuteVideoBtn');
@@ -1351,22 +1354,41 @@
     if (!rawUrl) return;
 
     currentVideoId = video.videoId || null;
+    isVideoReplayMode = Boolean(video.isReplay);
 
+    if (titleEl) {
+      titleEl.textContent = isVideoReplayMode ? '🔁 Video Replay' : '🎬 Video Round';
+    }
     if (playFallbackBtn) playFallbackBtn.style.display = 'none';
     if (unmuteBtn) unmuteBtn.style.display = 'none';
     if (message) {
       message.style.color = '#d7e6ff';
-      message.textContent = 'Host will send the question after the video.';
+      message.textContent = isVideoReplayMode
+        ? '⏸️ Timer paused while re-watching. Video will close & timer will resume when finished.'
+        : 'Host will send the question after the video.';
     }
 
     let videoEndedSent = false;
     const notifyVideoEnded = () => {
       if (videoEndedSent) return;
       videoEndedSent = true;
-      if (ws?.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'video_ended', payload: { videoId: currentVideoId, playerName: myName } }));
+      const endedId = currentVideoId;
+      const wasReplay = isVideoReplayMode;
+      if (wasReplay) {
+        hideVideoPopup();
+        if (ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'media_replay_ended', payload: { mediaType: 'video', videoId: endedId, playerName: myName } }));
+        }
+        if (timerPaused && timerPausedRemainingMs > 0 && !locked) {
+          resumeTimer();
+        }
+        showNotification('🎬 Video finished — Timer resumed!', false);
+      } else {
+        if (ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'video_ended', payload: { videoId: endedId, playerName: myName } }));
+        }
+        showVideoEndedNotification('🎬 Video khatm ho gaya! Host ab question bhejenge.');
       }
-      showVideoEndedNotification('🎬 Video khatm ho gaya! Host ab question bhejenge.');
     };
 
     let iframeContainer = document.getElementById('videoIframeContainer');
@@ -1391,10 +1413,10 @@
       popup.classList.add('visible');
       if (playFallbackBtn) {
         playFallbackBtn.style.display = 'inline-block';
-        playFallbackBtn.textContent = '✅ Video Finished / Continue';
+        playFallbackBtn.textContent = isVideoReplayMode ? '✅ Video Finished — Resume Timer' : '✅ Video Finished / Continue';
         playFallbackBtn.onclick = () => {
           notifyVideoEnded();
-          if (message) message.textContent = 'Notified host. Waiting for question...';
+          if (!isVideoReplayMode && message) message.textContent = 'Notified host. Waiting for question...';
         };
       }
       const onYtMessage = (ev) => {
@@ -1415,6 +1437,7 @@
 
     const targetUrl = new URL(rawUrl, window.location.origin).href;
     player.src = targetUrl;
+    player.currentTime = 0;
     player.onended = notifyVideoEnded;
 
     player.onerror = () => {
@@ -1432,10 +1455,10 @@
       }
       if (playFallbackBtn) {
         playFallbackBtn.style.display = 'inline-block';
-        playFallbackBtn.textContent = 'Skip / Notify Host';
+        playFallbackBtn.textContent = isVideoReplayMode ? 'Skip & Resume Timer' : 'Skip / Notify Host';
         playFallbackBtn.onclick = () => {
           notifyVideoEnded();
-          if (message) message.textContent = 'Notified host. Waiting for question...';
+          if (!isVideoReplayMode && message) message.textContent = 'Notified host. Waiting for question...';
         };
       }
     };
@@ -1448,63 +1471,85 @@
         player.muted = false;
         player.volume = 1.0;
         if (unmuteBtn) unmuteBtn.style.display = 'none';
-        if (message) message.textContent = '🎬 Playing video with sound!';
+        if (message) {
+          message.textContent = isVideoReplayMode
+            ? '🔁 Replaying video with sound (timer paused until end)...'
+            : '🎬 Playing video with sound!';
+        }
       } catch (e) {}
     };
 
     popup.onclick = unmuteNow;
 
-    // Start with muted autoplay (always permitted by modern browser security policies)
-    player.muted = true;
-    player.volume = 1.0;
-    const playPromise = player.play();
-    if (playPromise !== undefined) {
-      playPromise.then(() => {
-        if (unmuteBtn) {
-          unmuteBtn.style.display = 'inline-block';
-          unmuteBtn.textContent = '🔊 Tap Anywhere to Unmute Sound!';
-          unmuteBtn.onclick = (e) => {
-            e.stopPropagation();
-            unmuteNow();
-          };
-        }
-        if (message) message.textContent = '🎬 Video is playing. Tap anywhere for sound!';
-        ['click', 'touchstart', 'pointerdown', 'keydown'].forEach(evt => {
-          window.addEventListener(evt, unmuteNow, { once: true, passive: true });
+    const startMutedPlayback = () => {
+      player.muted = true;
+      player.volume = 1.0;
+      const mutedPromise = player.play();
+      if (mutedPromise !== undefined) {
+        mutedPromise.then(() => {
+          if (unmuteBtn) {
+            unmuteBtn.style.display = 'inline-block';
+            unmuteBtn.textContent = '🔊 Tap Anywhere to Unmute Sound!';
+            unmuteBtn.onclick = (e) => {
+              e.stopPropagation();
+              unmuteNow();
+            };
+          }
+          if (message) message.textContent = '🎬 Video is playing. Tap anywhere for sound!';
+          ['click', 'touchstart', 'pointerdown', 'keydown'].forEach(evt => {
+            window.addEventListener(evt, unmuteNow, { once: true, passive: true });
+          });
+          setTimeout(() => {
+            try {
+              player.muted = false;
+              if (!player.muted && unmuteBtn) unmuteBtn.style.display = 'none';
+            } catch (e) {}
+          }, 600);
+        }).catch(err => {
+          console.warn('Autoplay blocked by browser policy:', err);
+          if (playFallbackBtn) {
+            playFallbackBtn.style.display = 'inline-block';
+            playFallbackBtn.textContent = '▶ Tap to Play Video with Sound';
+            playFallbackBtn.onclick = () => {
+              player.muted = false;
+              player.volume = 1.0;
+              player.play().then(() => {
+                playFallbackBtn.style.display = 'none';
+                if (message) message.textContent = '🎬 Playing video with sound!';
+              }).catch(() => {
+                player.muted = true;
+                player.play();
+                playFallbackBtn.style.display = 'none';
+                if (unmuteBtn) unmuteBtn.style.display = 'inline-block';
+              });
+            };
+          }
+          if (message) message.textContent = '⚠️ Tap button above to start the video.';
         });
-        // Auto-unmute if user has already interacted with the page
-        setTimeout(() => {
-          try {
-            player.muted = false;
-            if (!player.muted && unmuteBtn) unmuteBtn.style.display = 'none';
-          } catch (e) {}
-        }, 600);
-      }).catch(err => {
-        console.warn('Autoplay blocked by browser policy:', err);
-        if (playFallbackBtn) {
-          playFallbackBtn.style.display = 'inline-block';
-          playFallbackBtn.textContent = '▶ Tap to Play Video with Sound';
-          playFallbackBtn.onclick = () => {
-            player.muted = false;
-            player.volume = 1.0;
-            player.play().then(() => {
-              playFallbackBtn.style.display = 'none';
-              if (message) message.textContent = '🎬 Playing video with sound!';
-            }).catch(() => {
-              player.muted = true;
-              player.play();
-              playFallbackBtn.style.display = 'none';
-              if (unmuteBtn) unmuteBtn.style.display = 'inline-block';
-            });
-          };
-        }
-        if (message) message.textContent = '⚠️ Tap button above to start the video.';
-      });
+      }
+    };
+
+    if (isVideoReplayMode) {
+      // Player has already interacted during quiz; try unmuted playback immediately first
+      player.muted = false;
+      player.volume = 1.0;
+      const unmutedPromise = player.play();
+      if (unmutedPromise !== undefined) {
+        unmutedPromise.then(() => {
+          if (unmuteBtn) unmuteBtn.style.display = 'none';
+          if (message) message.textContent = '🔁 Replaying video with sound (timer paused until video ends)...';
+        }).catch(() => {
+          startMutedPlayback();
+        });
+      }
+    } else {
+      startMutedPlayback();
     }
   }
 
   function hideVideoPopup() {
     const popup = document.getElementById('videoQuestionPopup');
+    const titleEl = popup ? popup.querySelector('h2') : null;
     const player = document.getElementById('questionVideo');
     const iframeContainer = document.getElementById('videoIframeContainer');
     if (iframeContainer) {
@@ -1519,7 +1564,9 @@
     player.load();
     popup.classList.remove('visible');
     popup.onclick = null;
+    if (titleEl) titleEl.textContent = '🎬 Video Round';
     currentVideoId = null;
+    isVideoReplayMode = false;
     const playFallbackBtn = document.getElementById('playVideoFallback');
     const unmuteBtn = document.getElementById('unmuteVideoBtn');
     if (playFallbackBtn) playFallbackBtn.style.display = 'none';
@@ -1528,37 +1575,71 @@
 
   function showAudioPopup(audio) {
     const popup = document.getElementById('audioQuestionPopup');
+    const titleEl = popup ? popup.querySelector('h2') : null;
     const player = document.getElementById('questionAudio');
     const playButton = document.getElementById('playAudioFallback');
     const message = document.getElementById('audioPlaybackMessage');
     if (!audio || !audio.url) return;
     currentAudioId = audio.audioId || null;
+    isAudioReplayMode = Boolean(audio.isReplay);
+    if (titleEl) {
+      titleEl.textContent = isAudioReplayMode ? '🔁 Audio Replay' : '🎧 Listen carefully';
+    }
     player.src = new URL(audio.url, window.location.origin).href;
+    player.currentTime = 0;
     player.muted = false;
     player.defaultMuted = false;
     player.volume = 1.0;
     popup.classList.add('visible');
     playButton.hidden = true;
-    message.textContent = 'Host will send the question after the audio.';
+    message.textContent = isAudioReplayMode
+      ? '⏸️ Timer paused while re-listening. Popup will close & timer will resume when audio finishes.'
+      : 'Host will send the question after the audio.';
     player.load();
-    player.onended = () => {
-      if (ws?.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'audio_ended', payload: { audioId: currentAudioId, playerName: myName } }));
+    let audioEndedSent = false;
+    const notifyAudioEnded = () => {
+      if (audioEndedSent) return;
+      audioEndedSent = true;
+      const endedId = currentAudioId;
+      const wasReplay = isAudioReplayMode;
+      if (wasReplay) {
+        hideAudioPopup();
+        if (ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'media_replay_ended', payload: { mediaType: 'audio', audioId: endedId, playerName: myName } }));
+        }
+        if (timerPaused && timerPausedRemainingMs > 0 && !locked) {
+          resumeTimer();
+        }
+        showNotification('🎧 Audio finished — Timer resumed!', false);
+      } else {
+        if (ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'audio_ended', payload: { audioId: endedId, playerName: myName } }));
+        }
+        showAudioEndedNotification('🎧 Audio khatm ho gaya! Host ab question bhejenge.');
       }
-      showAudioEndedNotification('🎧 Audio khatm ho gaya! Host ab question bhejenge.');
     };
-    const showPlayFallback = text => {
+    player.onended = notifyAudioEnded;
+    const showPlayFallback = (text, btnLabel = '🔊 Tap to Play Audio with Sound', onBtnClick = null) => {
       message.textContent = text;
       playButton.hidden = false;
-      playButton.textContent = '🔊 Tap to Play Audio with Sound';
+      playButton.textContent = btnLabel;
+      if (onBtnClick) playButton.onclick = onBtnClick;
     };
-    player.onerror = () => showPlayFallback('Audio could not be loaded. Check the connection or audio file format.');
+    player.onerror = () => {
+      if (isAudioReplayMode) {
+        showPlayFallback('⚠️ Audio could not be loaded.', 'Skip & Resume Timer', notifyAudioEnded);
+      } else {
+        showPlayFallback('Audio could not be loaded. Check the connection or audio file format.');
+      }
+    };
     playButton.onclick = () => {
       player.muted = false;
       player.volume = 1.0;
       player.play().then(() => {
         playButton.hidden = true;
-        message.textContent = 'Host will send the question after the audio.';
+        message.textContent = isAudioReplayMode
+          ? '⏸️ Timer paused while re-listening. Timer will resume when audio finishes.'
+          : 'Host will send the question after the audio.';
       }).catch(() => showPlayFallback('Audio could not start. Tap to try again.'));
     };
     player.play().then(() => {
@@ -1570,6 +1651,7 @@
 
   function hideAudioPopup() {
     const popup = document.getElementById('audioQuestionPopup');
+    const titleEl = popup ? popup.querySelector('h2') : null;
     const player = document.getElementById('questionAudio');
     player.onended = null;
     player.onerror = null;
@@ -1577,9 +1659,11 @@
     player.removeAttribute('src');
     player.load();
     popup.classList.remove('visible');
+    if (titleEl) titleEl.textContent = '🎧 Listen carefully';
     document.getElementById('playAudioFallback').hidden = true;
     document.getElementById('audioPlaybackMessage').textContent = 'Host will send the question after the audio.';
     currentAudioId = null;
+    isAudioReplayMode = false;
   }
 
   function showVideoEndedNotification(customMsg) {
@@ -1688,10 +1772,42 @@
     }
 
     if (msg.type === 'video_preview') {
-      showVideoPopup(msg.payload || {});
+      showVideoPopup({ ...(msg.payload || {}), isReplay: false });
     }
     if (msg.type === 'audio_preview') {
-      showAudioPopup(msg.payload || {});
+      showAudioPopup({ ...(msg.payload || {}), isReplay: false });
+    }
+
+    if (msg.type === 'media_replay') {
+      const p = msg.payload || {};
+      if (!locked && timerDurationMs > 0 && !timerPaused) {
+        pauseTimer();
+        const fb = document.getElementById('feedback');
+        if (fb) {
+          fb.innerText = p.mediaType === 'audio'
+            ? '⏸️ Timer paused — replaying audio...'
+            : '⏸️ Timer paused — replaying video...';
+          fb.style.color = '#ffd54d';
+        }
+      }
+      if (p.mediaType === 'audio') {
+        showAudioPopup({ ...p, isReplay: true });
+      } else {
+        showVideoPopup({ ...p, isReplay: true });
+      }
+    }
+
+    if (msg.type === 'media_replay_ended') {
+      const p = msg.payload || {};
+      if (isVideoReplayMode || p.mediaType === 'video') {
+        hideVideoPopup();
+      }
+      if (isAudioReplayMode || p.mediaType === 'audio') {
+        hideAudioPopup();
+      }
+      if (timerPaused && timerPausedRemainingMs > 0 && !locked) {
+        resumeTimer();
+      }
     }
 
     if (msg.type === 'question') {
@@ -2979,6 +3095,7 @@
 
   function pauseTimer() {
     if (timerPaused) return;
+    if (timerDurationMs <= 0) return;
     timerPaused = true;
     if (timerRafId) {
       cancelAnimationFrame(timerRafId);
@@ -3003,6 +3120,7 @@
     document.getElementById('feedback').innerText = '▶️ Timer resumed.';
     document.getElementById('feedback').style.color = '#39ff14';
 
+    lastReportedSec = Math.ceil(timerPausedRemainingMs / 1000);
     timerStartTime = performance.now() - (timerDurationMs - timerPausedRemainingMs);
     timerRafId = requestAnimationFrame(stepTimerFrame);
   }

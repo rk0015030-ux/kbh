@@ -2501,8 +2501,10 @@ wss.on('connection', (ws) => {
           }
         }
 
-        // 2. Sync media preview if running
-        if (room.currentVideo) {
+        // 2. Sync media preview or active replay if running
+        if (room.activeReplay) {
+          send(ws, { type: 'media_replay', payload: room.activeReplay });
+        } else if (room.currentVideo) {
           send(ws, { type: 'video_preview', payload: room.currentVideo });
         } else if (room.currentAudio) {
           send(ws, { type: 'audio_preview', payload: room.currentAudio });
@@ -2600,14 +2602,20 @@ wss.on('connection', (ws) => {
             send(ws, { type: 'audio_preview', payload: room.currentAudio });
           }
 
-          // 4. Sync active question
+          // 4. Sync active question (accounting for paused replay time)
           if (room.currentQuestion) {
             const questionPayload = { ...room.currentQuestion };
             if (questionPayload.startedAt && questionPayload.timeLimitSec) {
-              const elapsedSec = Math.floor((Date.now() - questionPayload.startedAt) / 1000);
+              const effectiveNow = room.timerPausedAt || Date.now();
+              const elapsedSec = Math.floor((effectiveNow - questionPayload.startedAt) / 1000);
               questionPayload.remainingTimeSec = Math.max(0, Number(questionPayload.timeLimitSec) - elapsedSec);
             }
             send(ws, { type: 'question', payload: questionPayload });
+            if (room.activeReplay) {
+              send(ws, { type: 'media_replay', payload: room.activeReplay });
+            } else if (room.timerPausedAt) {
+              send(ws, { type: 'timer_control', payload: { action: 'pause' } });
+            }
 
             if (room.currentQuestion.hostSelectedAnswer) {
               send(ws, { type: 'host_answer_selected', payload: { answer: room.currentQuestion.hostSelectedAnswer } });
@@ -2715,6 +2723,8 @@ wss.on('connection', (ws) => {
       }
       if (result === 'wrong') room.questionLevel = 1;
       room.currentQuestion.resultMarked = true;
+      room.activeReplay = null;
+      room.timerPausedAt = null;
       if (targetPlayer) {
         persistScoreSnapshot({
           playerId: targetPlayer.ws?.id || targetPlayer.playerId || playerId,
@@ -2806,6 +2816,8 @@ wss.on('connection', (ws) => {
       };
       room.currentVideo = null;
       room.currentAudio = null;
+      room.activeReplay = null;
+      room.timerPausedAt = null;
       if (room.lifelines) {
         room.lifelines.fiftyFiftyRemove = null;
       }
@@ -2909,6 +2921,79 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // 7.2 HOST-TRIGGERED VIDEO / AUDIO REPLAY FOR PLAYER (Auto-pauses timer, auto-closes & auto-resumes timer on end)
+    if (type === 'host_replay_media') {
+      const room = rooms.get(ws.roomId);
+      if (!room || ws.role !== 'host') return;
+      const mediaType = payload?.mediaType === 'audio' ? 'audio' : 'video';
+      let url = payload?.url;
+      let mediaName = payload?.name || (mediaType === 'audio' ? 'Audio Replay' : 'Video Replay');
+      const videoId = payload?.videoId || room.currentQuestion?.videoId || null;
+      const audioId = payload?.audioId || room.currentQuestion?.audioId || null;
+
+      if (!url) {
+        if (mediaType === 'video') {
+          url = (videoId && videoDatabase.get(videoId)?.url) || room.currentQuestion?.videoUrl || room.currentVideo?.url || null;
+        } else {
+          url = (audioId && audioDatabase.get(audioId)?.url) || room.currentQuestion?.audioUrl || room.currentAudio?.url || null;
+        }
+      }
+      if (!url) return;
+
+      if (!room.timerPausedAt) {
+        room.timerPausedAt = Date.now();
+      }
+      room.activeReplay = {
+        mediaType,
+        url,
+        name: mediaName,
+        videoId: mediaType === 'video' ? videoId : null,
+        audioId: mediaType === 'audio' ? audioId : null,
+        isReplay: true,
+        pausedTimer: true,
+        startedAt: Date.now()
+      };
+      broadcastToRoom(ws.roomId, { type: 'media_replay', payload: room.activeReplay });
+      return;
+    }
+
+    if (type === 'media_replay_ended' || type === 'host_stop_replay') {
+      const room = rooms.get(ws.roomId);
+      if (!room) return;
+      if (type === 'host_stop_replay' && ws.role !== 'host') return;
+      if (type === 'media_replay_ended' && ws.role !== 'player') return;
+
+      const finished = room.activeReplay || {
+        mediaType: payload?.mediaType === 'audio' ? 'audio' : 'video',
+        videoId: payload?.videoId || null,
+        audioId: payload?.audioId || null
+      };
+      // Only broadcast resume once per active replay
+      if (!room.activeReplay && type === 'media_replay_ended') return;
+
+      room.activeReplay = null;
+      if (room.timerPausedAt) {
+        if (room.currentQuestion?.startedAt) {
+          room.currentQuestion.startedAt += Math.max(0, Date.now() - room.timerPausedAt);
+        }
+        room.timerPausedAt = null;
+      }
+
+      const playerRecord = ws.role === 'player' ? room.players.get(ws.id) : null;
+      const playerName = ws.role === 'player' ? (ws.name || playerRecord?.name || payload?.playerName || 'Player') : 'Host';
+
+      broadcastToRoom(ws.roomId, {
+        type: 'media_replay_ended',
+        payload: {
+          ...finished,
+          playerId: ws.id,
+          playerName,
+          resumeTimer: true
+        }
+      });
+      return;
+    }
+
     if (type === 'lifeline_5050') {
       const room = rooms.get(ws.roomId);
       if (room) {
@@ -2959,6 +3044,14 @@ wss.on('connection', (ws) => {
       const room = rooms.get(ws.roomId);
       const action = payload?.action;
       if (!room || ws.role !== 'host' || !['pause', 'resume'].includes(action)) return;
+      if (action === 'pause' && !room.timerPausedAt) {
+        room.timerPausedAt = Date.now();
+      } else if (action === 'resume' && room.timerPausedAt) {
+        if (room.currentQuestion?.startedAt) {
+          room.currentQuestion.startedAt += Math.max(0, Date.now() - room.timerPausedAt);
+        }
+        room.timerPausedAt = null;
+      }
       broadcastToRoom(ws.roomId, { type: 'timer_control', payload: { action } });
       return;
     }
@@ -2983,6 +3076,8 @@ wss.on('connection', (ws) => {
       room.currentQuestion = null;
       room.currentVideo = null;
       room.currentAudio = null;
+      room.activeReplay = null;
+      room.timerPausedAt = null;
       room.questionLevel = 1;
       room.lifelines = { callUsed: false, fiftyFiftyUsed: false, fiftyFiftyRemove: null };
       broadcastScoreboard(room);

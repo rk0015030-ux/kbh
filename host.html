@@ -895,6 +895,24 @@
                   <span>🎧</span> Broadcast Audio
                 </button>
               </div>
+              <!-- Player Re-Watch / Re-Listen Replay Controls (Auto-pauses timer during replay, closes & resumes timer on end) -->
+              <div id="hostReplayMediaRow" style="margin-top:2px; padding-top:6px; border-top:1px dashed rgba(255,215,0,0.22); display:flex; flex-direction:column; gap:6px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                  <span style="font-size:11px; font-weight:700; color:#ffd54d; text-transform:uppercase; letter-spacing:0.3px;">🔁 Replay For Player</span>
+                  <span id="hostReplayStatusBadge" style="font-size:10px; color:#9ec5e8; font-weight:600;">Auto-Pause Timer</span>
+                </div>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+                  <button id="replayVideoOnPlayerBtn" type="button" style="background:linear-gradient(135deg, #3b1d5e, #5b2c91); color:#fff; border:1px solid #c084fc; border-radius:6px; padding:7px 8px; font-weight:700; font-size:12px; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:5px; box-shadow:0 2px 6px rgba(0,0,0,0.3);" title="Show video again on player screen (pauses timer, auto-closes & resumes timer when video ends)">
+                    <span>🔁</span> Replay Video
+                  </button>
+                  <button id="replayAudioOnPlayerBtn" type="button" style="background:linear-gradient(135deg, #1b4332, #2d6a4f); color:#fff; border:1px solid #95d5b2; border-radius:6px; padding:7px 8px; font-weight:700; font-size:12px; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:5px; box-shadow:0 2px 6px rgba(0,0,0,0.3);" title="Play audio again on player screen (pauses timer, auto-closes & resumes timer when audio ends)">
+                    <span>🔁</span> Replay Audio
+                  </button>
+                </div>
+                <button id="stopReplayResumeTimerBtn" type="button" style="display:none; width:100%; background:linear-gradient(135deg, #b45309, #d97706); color:#fff; border:1px solid #fcd34d; border-radius:6px; padding:6px 10px; font-weight:700; font-size:11px; cursor:pointer;">
+                  ⏹ Stop Replay & Resume Timer Now
+                </button>
+              </div>
               <!-- Quick media picker dropdown row if host wants to choose a specific media from library -->
               <div id="judgementMediaPickerRow" style="display:none; margin-top:2px; padding-top:6px; border-top:1px dashed rgba(255,255,255,0.12);">
                 <div style="display:flex; gap:6px; align-items:center;">
@@ -1160,6 +1178,12 @@
   let activeAudioPlaybackId = '';
   let videoReadyForQuestion = false;
   let audioReadyForQuestion = false;
+  let activeQuestionVideo = null;
+  let activeQuestionAudio = null;
+  let lastBroadcastVideo = null;
+  let lastBroadcastAudio = null;
+  let isReplayActive = false;
+  let activeReplayType = null;
   let nextVideoNotificationTimer;
   let nextVideoNotificationHideTimer;
   let hostVideoEndedNotificationTimer;
@@ -1532,6 +1556,13 @@ if (window.pdfjsLib) {
         if (msg.payload.text) {
           updateHostActiveQuestionDisplay(msg.payload.text, msg.payload.hostSelectedAnswer || null);
         }
+        activeQuestionVideo = (msg.payload.videoUrl || msg.payload.videoId)
+          ? { videoId: msg.payload.videoId || null, url: msg.payload.videoUrl || '', name: msg.payload.videoId || 'Question Video' }
+          : null;
+        activeQuestionAudio = (msg.payload.audioUrl || msg.payload.audioId)
+          ? { audioId: msg.payload.audioId || null, url: msg.payload.audioUrl || '', name: msg.payload.audioId || 'Question Audio' }
+          : null;
+        if (typeof updateReplayControlsUI === 'function') updateReplayControlsUI();
         startHostTimer(timeLimit);
       }
       if (msg.type === 'question_sent') {
@@ -1591,6 +1622,29 @@ if (window.pdfjsLib) {
       if (msg.type === 'timer_control') {
         controlHostTimer(msg.payload.action, false);
       }
+      if (msg.type === 'media_replay') {
+        isReplayActive = true;
+        activeReplayType = msg.payload?.mediaType === 'audio' ? 'audio' : 'video';
+        if (!hostTimerPaused && hostTimerLeft > 0 && !hostAnswerLocked) {
+          controlHostTimer('pause', false);
+        }
+        if (typeof updateReplayControlsUI === 'function') updateReplayControlsUI();
+      }
+      if (msg.type === 'media_replay_ended') {
+        const finishedType = msg.payload?.mediaType === 'audio' ? 'audio' : 'video';
+        isReplayActive = false;
+        activeReplayType = null;
+        if (hostTimerLeft > 0 && !hostAnswerLocked && hostTimerPaused) {
+          controlHostTimer('resume', false);
+        }
+        if (typeof updateReplayControlsUI === 'function') updateReplayControlsUI('finished');
+        const pName = msg.payload?.playerName ? `Player "${msg.payload.playerName}"` : 'Player';
+        const msgText = finishedType === 'audio'
+          ? `🎧 ${pName} screen par audio replay khatm! Popup band aur timer phir se start ho gaya.`
+          : `🎬 ${pName} screen par video replay khatm! Video hat gaya aur timer phir se start ho gaya.`;
+        showNotification(msgText, false);
+        log(`🔁 ${msgText}`);
+      }
       if (msg.type === 'video_ended') {
         videoReadyForQuestion = true;
         syncVideoQuestionControls();
@@ -1638,6 +1692,9 @@ if (window.pdfjsLib) {
         clearInterval(hostTimerInterval);
         hostTimerLeft = 0;
         hostTimerPaused = false;
+        isReplayActive = false;
+        activeReplayType = null;
+        if (typeof updateReplayControlsUI === 'function') updateReplayControlsUI();
         if (msg.payload.result === 'wrong') {
           syncQuestionLevelUI(1);
         } else if (msg.payload.level) {
@@ -2835,6 +2892,7 @@ if (window.pdfjsLib) {
 
     currentQuestionVideoId = video.videoId;
     activeVideoPlaybackId = video.videoId;
+    lastBroadcastVideo = { videoId: video.videoId, url: video.url, name: video.name };
     videoReadyForQuestion = false;
     syncVideoQuestionControls();
 
@@ -3486,6 +3544,7 @@ if (window.pdfjsLib) {
 
     currentQuestionAudioId = audio.audioId;
     activeAudioPlaybackId = audio.audioId;
+    lastBroadcastAudio = { audioId: audio.audioId, url: audio.url, name: audio.name };
     audioReadyForQuestion = false;
     syncVideoQuestionControls();
 
@@ -3516,14 +3575,109 @@ if (window.pdfjsLib) {
     }
   }
 
+  function updateReplayControlsUI(stateHint = null) {
+    const badge = document.getElementById('hostReplayStatusBadge');
+    const stopBtn = document.getElementById('stopReplayResumeTimerBtn');
+    if (stopBtn) {
+      stopBtn.style.display = isReplayActive ? 'block' : 'none';
+    }
+    if (badge) {
+      if (isReplayActive) {
+        badge.textContent = activeReplayType === 'audio'
+          ? '🔁 Replaying Audio (Timer Paused)'
+          : '🔁 Replaying Video (Timer Paused)';
+        badge.style.color = '#ffd54d';
+      } else if (stateHint === 'finished') {
+        badge.textContent = '✅ Finished — Timer Resumed!';
+        badge.style.color = '#45e27a';
+      } else if (activeQuestionVideo || activeQuestionAudio) {
+        badge.textContent = activeQuestionVideo ? '🎬 Question Video Ready' : '🎧 Question Audio Ready';
+        badge.style.color = '#79e0bd';
+      } else {
+        badge.textContent = 'Auto-Pause Timer';
+        badge.style.color = '#9ec5e8';
+      }
+    }
+  }
+
+  async function triggerReplayMediaOnPlayer(mediaType, specificId = null) {
+    const type = mediaType === 'audio' ? 'audio' : 'video';
+    let targetMedia = null;
+
+    if (specificId) {
+      if (type === 'video') {
+        const found = videoLibrary.find(v => v.videoId === specificId);
+        if (found) targetMedia = { videoId: found.videoId, url: found.url, name: found.name };
+      } else {
+        const found = audioLibrary.find(a => a.audioId === specificId);
+        if (found) targetMedia = { audioId: found.audioId, url: found.url, name: found.name };
+      }
+    } else if (type === 'video') {
+      const qVidId = getQuestionVideoId();
+      const libMatch = qVidId ? videoLibrary.find(v => v.videoId === qVidId) : (selectedVideoId ? videoLibrary.find(v => v.videoId === selectedVideoId) : null);
+      targetMedia = activeQuestionVideo || (libMatch ? { videoId: libMatch.videoId, url: libMatch.url, name: libMatch.name } : null) || lastBroadcastVideo;
+      if (!targetMedia && videoLibrary.length === 1) {
+        targetMedia = { videoId: videoLibrary[0].videoId, url: videoLibrary[0].url, name: videoLibrary[0].name };
+      }
+    } else {
+      const qAudId = getQuestionAudioId();
+      const libMatch = qAudId ? audioLibrary.find(a => a.audioId === qAudId) : (selectedAudioId ? audioLibrary.find(a => a.audioId === selectedAudioId) : null);
+      targetMedia = activeQuestionAudio || (libMatch ? { audioId: libMatch.audioId, url: libMatch.url, name: libMatch.name } : null) || lastBroadcastAudio;
+      if (!targetMedia && audioLibrary.length === 1) {
+        targetMedia = { audioId: audioLibrary[0].audioId, url: audioLibrary[0].url, name: audioLibrary[0].name };
+      }
+    }
+
+    if (!targetMedia || !targetMedia.url) {
+      showJudgementMediaPicker(type, true);
+      return;
+    }
+
+    if (!(await waitForHostConnection())) return alert('Connection lost. Please reconnect to server.');
+
+    isReplayActive = true;
+    activeReplayType = type;
+    if (!hostTimerPaused && hostTimerLeft > 0 && !hostAnswerLocked) {
+      controlHostTimer('pause', false);
+    }
+    updateReplayControlsUI();
+
+    ws.send(JSON.stringify({
+      type: 'host_replay_media',
+      payload: {
+        mediaType: type,
+        url: targetMedia.url,
+        name: targetMedia.name || (type === 'audio' ? 'Audio Replay' : 'Video Replay'),
+        videoId: type === 'video' ? (targetMedia.videoId || null) : null,
+        audioId: type === 'audio' ? (targetMedia.audioId || null) : null
+      }
+    }));
+
+    const label = type === 'audio' ? 'Audio' : 'Video';
+    showNotification(`🔁 Player screen par "${targetMedia.name || label}" dubara chalaya gaya (Timer paused)!`, false);
+    log(`🔁 HOST REPLAY: Playing ${label} "${targetMedia.name || targetMedia.url}" on player screen. Timer paused until it finishes.`);
+  }
+
+  function stopReplayAndResumeTimer() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'host_stop_replay', payload: { mediaType: activeReplayType || 'video' } }));
+  }
+
   const playAudioBtnEl = document.getElementById('playAudioBtn');
   if (playAudioBtnEl) playAudioBtnEl.onclick = () => triggerBroadcastAudio();
   const broadcastAudioBtnEl = document.getElementById('broadcastAudioBtn');
   if (broadcastAudioBtnEl) broadcastAudioBtnEl.onclick = () => triggerBroadcastAudio();
+  const replayVideoBtnEl = document.getElementById('replayVideoOnPlayerBtn');
+  if (replayVideoBtnEl) replayVideoBtnEl.onclick = () => triggerReplayMediaOnPlayer('video');
+  const replayAudioBtnEl = document.getElementById('replayAudioOnPlayerBtn');
+  if (replayAudioBtnEl) replayAudioBtnEl.onclick = () => triggerReplayMediaOnPlayer('audio');
+  const stopReplayBtnEl = document.getElementById('stopReplayResumeTimerBtn');
+  if (stopReplayBtnEl) stopReplayBtnEl.onclick = stopReplayAndResumeTimer;
 
-  function showJudgementMediaPicker(type) {
+  function showJudgementMediaPicker(type, isReplay = false) {
     const row = document.getElementById('judgementMediaPickerRow');
     const select = document.getElementById('judgementMediaSelect');
+    const playBtn = document.getElementById('judgementPlaySelectedMediaBtn');
     if (!row || !select) return;
 
     if (type === 'video') {
@@ -3535,6 +3689,8 @@ if (window.pdfjsLib) {
       select.innerHTML = audioLibrary.map(a => `<option value="${a.audioId}">🎧 ${escapeHtml(a.name)}</option>`).join('');
       select.dataset.mediaType = 'audio';
     }
+    select.dataset.replayMode = isReplay ? '1' : '0';
+    if (playBtn) playBtn.textContent = isReplay ? '🔁 Replay' : '▶ Send';
     row.style.display = 'block';
   }
 
@@ -3544,8 +3700,11 @@ if (window.pdfjsLib) {
       const select = document.getElementById('judgementMediaSelect');
       const val = select.value;
       const type = select.dataset.mediaType;
+      const isReplay = select.dataset.replayMode === '1';
       if (!val) return;
-      if (type === 'video') {
+      if (isReplay) {
+        triggerReplayMediaOnPlayer(type, val);
+      } else if (type === 'video') {
         selectLibraryVideo(val);
         triggerBroadcastVideo(val);
       } else {
@@ -4835,6 +4994,11 @@ if (window.pdfjsLib) {
     if (!(await waitForHostConnection())) return alert('Connection lost. The question was not sent. Please try again.');
     currentQuestionVideoId = payload.videoId;
     currentQuestionAudioId = payload.audioId;
+    activeQuestionVideo = payload.videoId ? { videoId: payload.videoId, url: payload.videoUrl, name: videoItem?.name || payload.videoId } : null;
+    activeQuestionAudio = payload.audioId ? { audioId: payload.audioId, url: payload.audioUrl, name: audioItem?.name || payload.audioId } : null;
+    isReplayActive = false;
+    activeReplayType = null;
+    if (typeof updateReplayControlsUI === 'function') updateReplayControlsUI();
     activeVideoPlaybackId = '';
     activeAudioPlaybackId = '';
     const hostPlayer = document.getElementById('hostVideoPlayer');
@@ -5021,6 +5185,13 @@ if (window.pdfjsLib) {
     clearInterval(hostTimerInterval);
     hostTimerLeft = 0;
     hostTimerPaused = false;
+    isReplayActive = false;
+    activeReplayType = null;
+    activeQuestionVideo = null;
+    activeQuestionAudio = null;
+    lastBroadcastVideo = null;
+    lastBroadcastAudio = null;
+    if (typeof updateReplayControlsUI === 'function') updateReplayControlsUI();
     updateHostTimerDisplay('--', null);
     updateHostTimerButtons();
     ws.send(JSON.stringify({ type: 'list_players' }));
